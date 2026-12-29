@@ -1,4 +1,4 @@
-VERSION ?= 0.1.0-alpha.9
+VERSION ?= 1.2.0-alpha.5
 DIST    := dist
 LDFLAGS := -s -w -X main.version=$(VERSION)
 

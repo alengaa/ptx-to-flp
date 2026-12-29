@@ -59,8 +59,15 @@ func decodeU16(d []byte) string {
 }
 
 func TestSidesAndMap(t *testing.T) {
-	s := lineSides([]ptx.AudioLine{{Name: "inst"}, {Name: "inst"}, {Name: "vox"}, {Name: "kick R"}})
-	if s[0] != panLeft || s[1] != panRight || s[2] != panCenter || s[3] != panRight {
+	c := func(f string, start int64) []ptx.AudioClip {
+		return []ptx.AudioClip{{File: f, Start: start, Length: 10}}
+	}
+	s := lineSides([]ptx.AudioLine{
+		{Name: "inst", Clips: c("inst.L.wav", 0)}, {Name: "inst", Clips: c("inst.R.wav", 0)},
+		{Name: "vox", Clips: c("v1.wav", 0)}, {Name: "kick R", Clips: c("kick.R.wav", 0)}, {Name: "Low L", Clips: c("take_348.wav", 0)},
+		{Name: "take", Clips: c("a.wav", 0)}, {Name: "take", Clips: c("b.wav", 50)}, // two mono lines sharing a name
+	})
+	if s[0] != panLeft || s[1] != panRight || s[2] != panCenter || s[3] != panRight || s[4] != panCenter || s[5] != panCenter || s[6] != panCenter {
 		t.Fatalf("%v", s)
 	}
 	m := newTempoMap([]ptx.TempoEvent{{Ticks: 0, BPM: 120}, {Ticks: 4 * ptx.TicksPerBeat, BPM: 60}})
@@ -114,5 +121,15 @@ func TestRecoverTakesAddsLanes(t *testing.T) {
 	b, _, _ = BuildFLPFull(BuildOptions{Events: ev, StartBar: 1, Audio: au, AudioDir: "/aud"})
 	if items, _, _ := decodeItems(t, b); len(items) != 1 {
 		t.Fatalf("without recovery: %d items", len(items))
+	}
+}
+
+func TestClipSideIgnoresFadePieces(t *testing.T) {
+	l := ptx.AudioLine{Name: "Chorus", Clips: []ptx.AudioClip{
+		{File: "Beat-VARI_05.L.wav", Fade: true},
+		{File: "Take.07_97.wav"},
+	}}
+	if got := clipSide(l); got != "" {
+		t.Fatalf("side %q, want none", got)
 	}
 }

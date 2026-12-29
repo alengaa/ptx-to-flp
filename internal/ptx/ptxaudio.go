@@ -137,8 +137,10 @@ type AudioClip struct {
 	Length     int64  // samples
 	SrcOffset  int64  // samples trimmed from the start of the source file
 	Muted      bool   // clip is muted in Pro Tools (flag byte of the placement reference)
-	Fade       bool   // placement flagged as a fade piece (only read with IncludeFades)
+	Fade       bool   // legacy: fade markers are no longer read as clips
 	Kind       byte   // placement kind byte (1, 2 or 3); kind 2 clips sit under their neighbours
+	FadeIn     int64  // fade-in length in samples (0 = none)
+	FadeOut    int64  // fade-out length in samples (0 = none)
 }
 
 // AudioLine is one Pro Tools playlist line (one mono channel) holding clips.
@@ -149,6 +151,7 @@ type AudioLine struct {
 	// Inactive: the line is a playlist that is not on any track of the session, so Pro Tools
 	// does not play it (its clips are the ones that appear muted / not in use).
 	Inactive bool
+	markers  []fadeMarker
 }
 
 // PTXAudio is everything the FLP builder needs from the PTX.
@@ -156,6 +159,8 @@ type PTXAudio struct {
 	SampleRate int
 	Lines      []AudioLine // only lines that contain clips, in PTX order
 	EmptyLines int
+	// FadesApplied counts the fades and crossfades put on clips.
+	FadesApplied int
 	// OverlapsTrimmed counts clips shortened, split or removed because a later clip covers them.
 	OverlapsTrimmed int
 	// Unplaced are regions that exist in the session's clip list (typically takes that were
@@ -178,11 +183,15 @@ func resolveOverlaps(clips []AudioClip, sr int) ([]AudioClip, int) {
 	minLen := int64(sr) / 500 // ignore slivers under 2 ms
 	// Which clip is on top where two overlap: kind 2 placements sit underneath their
 	// neighbours (verified on a real session: a kind 1 clip keeps its full length over a
-	// kind 2 clip that starts inside it, and a kind 3 clip cuts a kind 2 clip's tail). Between
-	// equal ranks the later start wins.
+	// kind 2 clip that starts inside it, and a kind 3 clip cuts a kind 2 clip's tail), and a
+	// kind 1 clip sits on top of a kind 3 clip that starts inside it (a muted take under an
+	// unmuted comp piece). Between equal ranks the later start wins.
 	rank := func(c AudioClip) int {
-		if c.Kind == 2 {
+		switch c.Kind {
+		case 2:
 			return 0
+		case 1:
+			return 2
 		}
 		return 1
 	}
@@ -398,8 +407,7 @@ func sessionOriginSamples(d []byte, top []*pblock, sr int) int64 {
 
 // ReadOptions tunes how placements are read.
 type ReadOptions struct {
-	// IncludeFades also reads placements the session flags as fade pieces. They are skipped
-	// by default because libptformat and PTX2RPP both treat the flag as "not a clip".
+	// IncludeFades is ignored: fade markers are never clips (they carry the session's fades).
 	IncludeFades bool
 }
 
@@ -458,6 +466,7 @@ func ReadPTXAudioOpts(path string, opt ReadOptions) (*PTXAudio, error) {
 		}
 	}
 
+	fadeList := readFadeList(d, top)
 	usedRegion := map[int]bool{}
 	for _, m := range maps {
 		count := 0
@@ -481,6 +490,7 @@ func ReadPTXAudioOpts(path string, opt ReadOptions) (*PTXAudio, error) {
 			count++
 
 			line := AudioLine{Name: ci.name, Channel: ci.num}
+			var markers []fadeMarker
 			for _, pl := range e.kids {
 				if pl.ct != 0x1050 {
 					continue
@@ -499,6 +509,15 @@ func ReadPTXAudioOpts(path string, opt ReadOptions) (*PTXAudio, error) {
 					if start5 >= zeroTicks {
 						start = int64(start5 - zeroTicks)
 					}
+					// Fade markers: 44-byte placements ending in 0x01, or 48-byte placements with the fade
+					// flag (byte 46). Their "region index" is an index into the fade list, not a region.
+					if sp := pl.off + pl.size - 1; (pl.size != 48 && sp < len(d) && d[sp] == 0x01) ||
+						(pl.size == 48 && d[pl.off+46] == 0x01) {
+						if ri < len(fadeList) {
+							markers = append(markers, fadeMarker{start, ri})
+						}
+						continue
+					}
 					reg, ok := byIdx[ri]
 					if !ok {
 						continue
@@ -513,11 +532,6 @@ func ReadPTXAudioOpts(path string, opt ReadOptions) (*PTXAudio, error) {
 					if isFade && !opt.IncludeFades {
 						continue
 					}
-					// Older sessions mark stale references with a trailing 0x01; the newer
-					// 48-byte placement blocks always end in 0x01, so the test does not apply.
-					if sp := pl.off + pl.size - 1; pl.size != 48 && sp < len(d) && d[sp] == 0x01 {
-						continue
-					}
 					file := ""
 					if reg.fileIndex >= 0 && reg.fileIndex < len(files) {
 						file = files[reg.fileIndex]
@@ -528,6 +542,7 @@ func ReadPTXAudioOpts(path string, opt ReadOptions) (*PTXAudio, error) {
 					})
 				}
 			}
+			line.markers = markers
 			pending = append(pending, line)
 		}
 		dropBackingFades(pending)
@@ -536,6 +551,7 @@ func ReadPTXAudioOpts(path string, opt ReadOptions) (*PTXAudio, error) {
 			var cut int
 			line.Clips, cut = resolveOverlaps(line.Clips, res.SampleRate)
 			res.OverlapsTrimmed += cut
+			res.FadesApplied += applyFades(line.Clips, line.markers, fadeList, res.SampleRate)
 			if len(line.Clips) == 0 {
 				res.EmptyLines++
 				continue
@@ -710,11 +726,19 @@ func dropBackingFades(lines []AudioLine) {
 			}
 		}
 	}
+	placed := map[string]bool{}
+	for f := range normal {
+		placed[f] = true
+	}
 	for i := range lines {
 		kept := lines[i].Clips[:0]
 		for _, c := range lines[i].Clips {
 			if c.Fade {
 				if on := normal[c.File]; len(on) > 0 && !(len(on) == 1 && on[i]) {
+					continue
+				}
+				// renders of the backing track (e.g. "<beat>-VARI_03.L.wav") are never takes
+				if derivedFromPlaced(c.File, placed) {
 					continue
 				}
 			}
@@ -737,8 +761,15 @@ func derivedFromPlaced(file string, placed map[string]bool) bool {
 	}
 	fs := stem(file)
 	for p := range placed {
-		if ps := stem(p); p != "" && len(fs) > len(ps)+1 && strings.HasPrefix(fs, ps+"-") {
+		ps := stem(p)
+		if p != "" && len(fs) > len(ps)+1 && strings.HasPrefix(fs, ps+"-") {
 			return true
+		}
+		// stereo halves: "<beat>.L.wav" has renders named "<beat>-VARI_03.L.wav"
+		if n := len(ps); n > 2 && (strings.HasSuffix(ps, ".L") || strings.HasSuffix(ps, ".R")) {
+			if base := ps[:n-2]; len(fs) > len(base)+1 && strings.HasPrefix(fs, base+"-") {
+				return true
+			}
 		}
 	}
 	return false

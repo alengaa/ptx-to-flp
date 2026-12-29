@@ -93,9 +93,9 @@ const (
 
 // cfg holds the options of the hamburger menu.
 var cfg = struct {
-	all, recoverTakes, fades, disk, openDone bool
-	changed                                  bool
-}{openDone: true}
+	all, recoverTakes, fades, disk, openDone, askTempo, mixer bool
+	changed                                                   bool
+}{all: true, recoverTakes: true, fades: false, disk: true, openDone: true}
 
 type paintStruct struct {
 	hdc      uintptr
@@ -455,7 +455,7 @@ func createMenu() {
 
 	// WS_POPUP | WS_BORDER-less, tool window so it has no taskbar button
 	hMenu, _, _ = pCreateWindowExW.Call(0x00000080, uintptr(unsafe.Pointer(u16(menuClass))), 0,
-		0x80000000, 0, 0, uintptr(scale(360)), uintptr(scale(46+7*46+12)), hMain, 0, inst, 0)
+		0x80000000, 0, 0, uintptr(scale(360)), uintptr(scale(46+9*46+12)), hMain, 0, inst, 0)
 	hBar = childOf(hMenu, "EDIT", "1", wsTabStop|esAutoHScroll|esNumber, 0, idBar)
 	hLines = childOf(hMenu, "EDIT", "2", wsTabStop|esAutoHScroll|esNumber, 0, idLines)
 	setFont(hBar, uiFont)
@@ -465,11 +465,13 @@ func createMenu() {
 		{label: "Audio lines to copy (0 = none)", edit: &hLines},
 		{label: "Copy all lines", flag: &cfg.all},
 		{label: "Recover unplaced takes (best guess)", flag: &cfg.recoverTakes},
-		{label: "Include fade pieces", flag: &cfg.fades},
 		{label: "Add WAVs the .ptx does not know (folder)", flag: &cfg.disk},
+		{label: "Translate tracks to mixer inserts (alpha)", flag: &cfg.mixer},
+		{label: "Ask when the project has tempo automation", flag: &cfg.askTempo},
 		{label: "Open folder when done", flag: &cfg.openDone},
 	}
 	layoutMenu()
+	updateLinesEnabled()
 }
 
 func menuRowRect(i, w int) rect {

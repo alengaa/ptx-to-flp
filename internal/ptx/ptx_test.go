@@ -137,3 +137,91 @@ func TestDropBackingFadesAndDerivedFiles(t *testing.T) {
 		t.Fatal("derived file detection is wrong")
 	}
 }
+
+func TestTempoConflict(t *testing.T) {
+	r := &Result{Events: []TempoEvent{{Ticks: 0, BPM: 94}, {Ticks: 4 * TicksPerBeat, BPM: 120}}, Manual: 144}
+	if !r.HasConflict() {
+		t.Fatal("94/120 against a manual 144 is a conflict")
+	}
+	r2 := &Result{Events: []TempoEvent{{Ticks: 0, BPM: 140.3351}, {Ticks: 9 * TicksPerBeat, BPM: 93}}, Manual: 93}
+	if !r2.HasConflict() {
+		t.Fatal("an automation that ends on the manual tempo still differs from a constant manual tempo")
+	}
+	r3 := &Result{Events: []TempoEvent{{Ticks: 0, BPM: 150}}, Manual: 150}
+	if r3.HasConflict() {
+		t.Fatal("a constant tempo equal to the manual tempo is no conflict")
+	}
+	r.UseManual()
+	if len(r.Events) != 1 || r.Events[0].BPM != 144 || r.Note == "" {
+		t.Fatalf("UseManual: %+v", r)
+	}
+}
+
+func TestStrayDefaultTempoIgnored(t *testing.T) {
+	mk := func() *Result {
+		return &Result{Events: []TempoEvent{{Ticks: 0, BPM: 150}, {Ticks: 16 * TicksPerBeat, BPM: 120}}}
+	}
+	IgnoreDefaultTempoChange = true
+	defer func() { IgnoreDefaultTempoChange = false }()
+	r := mk()
+	dropStrayDefaultTempo(r)
+	if len(r.Events) != 1 || r.Note == "" {
+		t.Fatalf("lone default 120 change should be ignored: %+v", r)
+	}
+	IgnoreDefaultTempoChange = false
+	r = mk()
+	dropStrayDefaultTempo(r)
+	if len(r.Events) != 2 {
+		t.Fatal("must keep the event when the option is off")
+	}
+	IgnoreDefaultTempoChange = true
+	r = &Result{Events: []TempoEvent{{Ticks: 0, BPM: 150}, {Ticks: 16 * TicksPerBeat, BPM: 100}}}
+	dropStrayDefaultTempo(r)
+	if len(r.Events) != 2 {
+		t.Fatal("a real change must stay")
+	}
+}
+
+func TestResolveOverlapsKind1StaysOverKind3(t *testing.T) {
+	sr := 1000
+	in := []AudioClip{
+		{RegionName: "a", Start: 0, Length: 1000, Kind: 3, Muted: true},
+		{RegionName: "b", Start: 1000, Length: 4000, Kind: 1},
+		{RegionName: "c", Start: 1200, Length: 4200, Kind: 3, Muted: true},
+	}
+	out, _ := resolveOverlaps(in, sr)
+	if len(out) != 3 || out[1].RegionName != "b" || out[1].Length != 4000 ||
+		out[2].RegionName != "c" || out[2].Start != 5000 || out[2].Length != 400 || out[2].SrcOffset != 3800 {
+		t.Fatalf("unexpected %+v", out)
+	}
+}
+
+func TestApplyFadesCrossfadeCentered(t *testing.T) {
+	sr := 48000
+	clips := []AudioClip{
+		{RegionName: "a", Start: 0, Length: 48000, SrcOffset: 0},
+		{RegionName: "b", Start: 48000, Length: 48000, SrcOffset: 48000},
+	}
+	fades := []ptFade{{kind: fadeCross, a: 2400, b: 4800}, {kind: fadeOut, a: 9600}, {kind: fadeIn, a: 4800}}
+	n := applyFades(clips, []fadeMarker{{48000, 0}, {96000, 1}, {0, 2}}, fades, sr)
+	if n != 3 {
+		t.Fatalf("applied %d", n)
+	}
+	a, b := clips[0], clips[1]
+	if b.Start != 45600 || b.SrcOffset != 45600 || b.Length != 50400 || b.FadeIn != 4800 ||
+		a.Length != 50400 || a.FadeOut != 4800 || a.FadeIn != 4800 || b.FadeOut != 9600 {
+		t.Fatalf("unexpected %+v %+v", a, b)
+	}
+}
+
+func TestDerivedFromPlacedStereoHalves(t *testing.T) {
+	placed := map[string]bool{"Beat X.L.wav": true, "Beat X.R.wav": true}
+	for _, f := range []string{"Beat X-VARI_03.L.wav", "Beat X-REV_04.R.wav"} {
+		if !derivedFromPlaced(f, placed) {
+			t.Errorf("%s should be a render of the beat", f)
+		}
+	}
+	if derivedFromPlaced("Take.07_21.wav", placed) {
+		t.Error("a take is not a render")
+	}
+}

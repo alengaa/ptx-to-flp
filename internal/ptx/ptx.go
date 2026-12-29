@@ -36,6 +36,8 @@ type Result struct {
 	FileName    string
 	BlocksFound int          // number of tempo-map blocks located in the file
 	Events      []TempoEvent // sorted by position, duplicates removed
+	Note        string       // explains a change made to the tempo (manual tempo used, event ignored)
+	Manual      float64      // the manually set tempo stored in the session (0 = not found)
 }
 
 func genXorDelta(xv, mul int, neg bool) int {
@@ -151,7 +153,82 @@ func extractFromData(d []byte) *Result {
 		}
 	}
 	sort.SliceStable(res.Events, func(a, b int) bool { return res.Events[a].Ticks < res.Events[b].Ticks })
+	dropStrayDefaultTempo(res)
+	res.Manual = manualTempo(d)
 	return res
+}
+
+// IgnoreDefaultTempoChange makes ExtractTempo ignore a lone 120 BPM event that follows a
+// different starting tempo. Pro Tools writes that default value in some sessions that are
+// really constant-tempo, and it would turn a steady project into one with a bogus tempo change.
+var IgnoreDefaultTempoChange = false
+
+func dropStrayDefaultTempo(res *Result) {
+	if !IgnoreDefaultTempoChange || len(res.Events) != 2 || res.Events[0].BPM == 120 || res.Events[1].BPM != 120 {
+		return
+	}
+	res.Note = fmt.Sprintf("A single tempo change to Pro Tools' default 120 BPM (at %s) was ignored; the project stays at %s BPM.",
+		FormatClock(float64(res.Events[1].Ticks)/float64(TicksPerBeat)*60/res.Events[0].BPM), FormatBPM(res.Events[0].BPM))
+	res.Events = res.Events[:1]
+}
+
+// manualTempoMagic opens the session's transport block (content type 0x2055); the manual
+// (conductor-off) tempo sits at its end as BPM*100 (u16) followed by a flag byte and a float64.
+var manualTempoMagic = []byte{0x5a, 0x05, 0x00}
+
+// manualTempo returns the manual tempo stored in the session, or 0 when it is not found.
+func manualTempo(d []byte) float64 {
+	for i := 0; i < len(d); {
+		j := bytes.Index(d[i:], manualTempoMagic)
+		if j < 0 {
+			return 0
+		}
+		p := i + j
+		i = p + 1
+		if p+9 > len(d) || d[p+7] != 0x55 || d[p+8] != 0x20 {
+			continue
+		}
+		sz := int(binary.LittleEndian.Uint32(d[p+3:]))
+		end := p + 7 + sz
+		if sz < 12 || end > len(d) {
+			continue
+		}
+		v := math.Float64frombits(binary.LittleEndian.Uint64(d[end-8:]))
+		if v >= minBPM && v <= maxBPM && math.Abs(float64(binary.LittleEndian.Uint16(d[end-11:]))/100-v) < 0.01 {
+			return v
+		}
+	}
+	return 0
+}
+
+// HasConflict reports whether the tempo the ruler (the tempo automation) gives differs from the
+// session's manually set tempo, i.e. the ruler is anything but that one constant tempo.
+func (r *Result) HasConflict() bool {
+	if r.Manual == 0 || len(r.Events) == 0 {
+		return false
+	}
+	return len(r.Events) > 1 || math.Abs(r.Events[0].BPM-r.Manual) >= 0.01
+}
+
+// UseManual replaces the tempo automation by a constant tempo: the manually set one.
+func (r *Result) UseManual() {
+	if r.Manual == 0 {
+		return
+	}
+	r.Events = []TempoEvent{{Ticks: 0, BPM: r.Manual}}
+	r.Note = fmt.Sprintf("The manually set tempo (%s BPM) is used instead of the tempo automation.", FormatBPM(r.Manual))
+}
+
+// DescribeRuler is a one-line summary of the tempo automation, for messages.
+func (r *Result) DescribeRuler() string {
+	var parts []string
+	for _, e := range r.Events {
+		parts = append(parts, FormatBPM(e.BPM))
+	}
+	if len(parts) == 1 {
+		return parts[0] + " BPM (constant)"
+	}
+	return strings.Join(parts, " -> ") + " BPM"
 }
 
 // ExtractTempo reads a .ptx file and returns its tempo information.
@@ -195,6 +272,9 @@ func (r *Result) Format() string {
 		return sb.String()
 	}
 
+	if r.Note != "" {
+		sb.WriteString(r.Note + "\n\n")
+	}
 	first := r.Events[0]
 	minB, maxB := first.BPM, first.BPM
 	distinct := map[float64]bool{}

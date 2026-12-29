@@ -238,6 +238,7 @@ func browse() {
 	ofn.lStructSize = uint32(unsafe.Sizeof(ofn))
 	ok, _, _ := pGetOpenFileNameW.Call(uintptr(unsafe.Pointer(&ofn)))
 	if ok != 0 {
+		tempoChoice = map[string]bool{}
 		setText(hEdit, syscall.UTF16ToString(file))
 		extract()
 	}
@@ -246,6 +247,7 @@ func browse() {
 func browseFolder() {
 	if p := pickFolder("Select the Pro Tools project folder (the one that contains the .ptx):"); p != "" {
 		delete(chosenPTX, p) // a new pick asks again if the folder holds several .ptx
+		tempoChoice = map[string]bool{}
 		setText(hEdit, p)
 		extract()
 	}
@@ -299,6 +301,31 @@ func resolveSource(p string) (source, error) {
 	return s, nil
 }
 
+// tempoChoice remembers, per .ptx, whether the user chose the manually set tempo (true) or
+// the tempo automation (false) when the two disagree.
+var tempoChoice = map[string]bool{}
+
+// resolveTempo decides between the tempo automation and the manually set tempo. The manually
+// set tempo always wins, unless the "ask about tempo automation" option is on: then a window
+// lets the user choose (the answer is remembered for that file until a new one is selected).
+func resolveTempo(path string, res *ptx.Result) {
+	if !res.HasConflict() {
+		return
+	}
+	if !cfg.askTempo {
+		res.UseManual()
+		return
+	}
+	manual, ok := tempoChoice[path]
+	if !ok {
+		manual = askTempoChoice(res)
+		tempoChoice[path] = manual
+	}
+	if manual {
+		res.UseManual()
+	}
+}
+
 func runExtract(src source) (out string) {
 	defer func() {
 		if r := recover(); r != nil {
@@ -309,6 +336,7 @@ func runExtract(src source) (out string) {
 	if err != nil {
 		return "Could not read the file:\n" + err.Error()
 	}
+	resolveTempo(src.ptxPath, res)
 	return src.note + res.Format()
 }
 
@@ -570,6 +598,7 @@ func createFLP() {
 		setText(hResult, "Could not read the file:\n"+err.Error())
 		return
 	}
+	resolveTempo(path, res)
 	text := src.note + res.Format()
 	if len(res.Events) == 0 {
 		setText(hResult, text+"\nNo FLP created.")
@@ -641,6 +670,13 @@ func createFLP() {
 		default:
 			opts.Audio, opts.AudioDir = au, dir
 			opts.RecoverTakes = u.recover
+			if cfg.mixer {
+				if m, e := ptx.ReadMixer(path); e != nil {
+					audioNote += "Mixer not translated: " + e.Error() + "\n"
+				} else {
+					opts.Mixer = m
+				}
+			}
 			if !u.all {
 				opts.Lines = u.lines
 				if u.lines == 0 {
@@ -711,6 +747,16 @@ func createFLP() {
 	}
 	text += audioNote
 	setText(hResult, text)
+	var notes []string
+	for _, l := range strings.Split(report, "\n") {
+		if t := strings.TrimSpace(l); strings.HasPrefix(t, "NOTE: ") {
+			notes = append(notes, strings.TrimPrefix(t, "NOTE: "))
+		}
+	}
+	if len(notes) > 0 {
+		pMessageBoxW.Call(0, uintptr(unsafe.Pointer(u16("Found while translating the tracks:\n\n- "+strings.Join(notes, "\n- ")))),
+			uintptr(unsafe.Pointer(u16("PTX to FLP"))), 0x40)
+	}
 	if cfg.openDone {
 		openInExplorer(out)
 	}
@@ -729,6 +775,7 @@ func wndProc(hwnd, msg, wparam, lparam uintptr) uintptr {
 		n, _, _ := pDragQueryFileW.Call(wparam, 0, uintptr(unsafe.Pointer(&buf[0])), uintptr(len(buf)))
 		pDragFinish.Call(wparam)
 		if n > 0 {
+			tempoChoice = map[string]bool{}
 			setText(hEdit, syscall.UTF16ToString(buf))
 			extract()
 		}

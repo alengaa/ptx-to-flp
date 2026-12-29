@@ -4,7 +4,7 @@ A small, free Windows program that converts a **Pro Tools session (`.ptx`)**
 into an **FL Studio project (`.flp`)**. No installation, no Python: a single
 `.exe` with a simple window.
 
-> **Alpha** (`0.1.0-alpha.9`). Always check the result in FL Studio. Tested with FL Studio 26.
+> **Alpha** (`1.2.0-alpha.5`). Always check the result in FL Studio. Tested with FL Studio 26.
 
 ## What it converts
 
@@ -51,7 +51,7 @@ Requires Go 1.24+. No third-party modules.
 
 ```sh
 make test
-make windows VERSION=0.1.0-alpha.9   # -> dist/ptx-to-flp_v0.1.0-alpha.9_windows_amd64.exe
+make windows VERSION=1.2.0-alpha.5   # -> dist/ptx-to-flp_v1.2.0-alpha.5_windows_amd64.exe
 ```
 
 On other systems a command-line stand-in is built for testing:

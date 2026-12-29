@@ -36,7 +36,8 @@ func main() {
 	}
 	fmt.Print(res.Format())
 	bar, lines, out, dir := 1, 0, "", ""
-	var rec, fades, disk bool
+	var rec, fades, disk, mix bool
+	manualTempo := true
 	for i := 2; i+1 < len(os.Args); i += 2 {
 		v := os.Args[i+1]
 		switch os.Args[i] {
@@ -50,10 +51,21 @@ func main() {
 			fades = v == "1"
 		case "disk":
 			disk = v == "1"
+		case "mixer":
+			mix = v == "1"
+		case "tempo":
+			manualTempo = v != "auto"
 		case "out":
 			out = v
 		case "audio":
 			dir = v
+		}
+	}
+	if res.HasConflict() {
+		fmt.Printf("Conflicting tempos: automation %s, manually set %s BPM (the manual one is used; add \"tempo auto\" to keep the automation).\n",
+			res.DescribeRuler(), ptx.FormatBPM(res.Manual))
+		if manualTempo {
+			res.UseManual()
 		}
 	}
 	if out == "" {
@@ -78,6 +90,14 @@ func main() {
 			o.AddDiskTakes = true
 		}
 		o.Audio = au
+		if mix {
+			m, e := ptx.ReadMixer(ptxPath)
+			if e != nil {
+				fmt.Println("Mixer:", e)
+			} else {
+				o.Mixer = m
+			}
+		}
 	}
 	b, rep, err := flp.BuildFLPFull(o)
 	fmt.Print(rep)

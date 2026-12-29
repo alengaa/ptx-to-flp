@@ -165,25 +165,69 @@ const (
 var sideRe = regexp.MustCompile(`(?i)(?:^|[\s._\-(\[])([lr])[)\]]?$`)
 
 // lineSides decides hard-pan sides for the selected lines: two consecutive lines with
-// the same track label are a split-stereo pair (first = left); otherwise a trailing
+// the same track label that really are a split-stereo pair (first = left); otherwise a trailing
 // L / R in the name decides; anything else stays centered.
+// clipSide returns "l" or "r" when the first clip's file is named like a split-stereo half
+// (for example "take.L.wav" / "take.R.wav"), else "".
+func clipSide(l ptx.AudioLine) string {
+	if len(l.Clips) == 0 {
+		return ""
+	}
+	// Fade pieces (backing bits of the instrumental on a take line) say nothing about the line.
+	first := l.Clips[0]
+	for _, c := range l.Clips {
+		if !c.Fade {
+			first = c
+			break
+		}
+	}
+	f := strings.TrimSpace(first.File)
+	f = strings.TrimSuffix(f, filepath.Ext(f))
+	if m := sideRe.FindStringSubmatch(f); m != nil {
+		return strings.ToLower(m[1])
+	}
+	return ""
+}
+
+// isStereoPair is true for two consecutive lines that share a track label and are the two
+// halves of one stereo track: their files end in .L / .R, or they hold the same clips at the
+// same positions. Two mono takes lines that merely share a name are not a pair.
+func isStereoPair(a, b ptx.AudioLine) bool {
+	if a.Name != b.Name {
+		return false
+	}
+	if clipSide(a) == "l" && clipSide(b) == "r" {
+		return true
+	}
+	if len(a.Clips) == 0 || len(a.Clips) != len(b.Clips) {
+		return false
+	}
+	for i := range a.Clips {
+		if a.Clips[i].Start != b.Clips[i].Start || a.Clips[i].Length != b.Clips[i].Length {
+			return false
+		}
+	}
+	return true
+}
+
 func lineSides(lines []ptx.AudioLine) []int {
 	sides := make([]int, len(lines))
 	for i := range sides {
 		sides[i] = panCenter
 	}
 	for i := 0; i < len(lines); i++ {
-		if i+1 < len(lines) && lines[i].Name == lines[i+1].Name {
+		if i+1 < len(lines) && isStereoPair(lines[i], lines[i+1]) {
 			sides[i], sides[i+1] = panLeft, panRight
 			i++
 			continue
 		}
-		if m := sideRe.FindStringSubmatch(lines[i].Name); m != nil {
-			if strings.EqualFold(m[1], "l") {
-				sides[i] = panLeft
-			} else {
-				sides[i] = panRight
-			}
+		// A lone line is panned only when its audio files say it is one half of a stereo
+		// recording (".L" / ".R"); a track name such as "Low L" proves nothing.
+		switch clipSide(lines[i]) {
+		case "l":
+			sides[i] = panLeft
+		case "r":
+			sides[i] = panRight
 		}
 	}
 	return sides
@@ -206,6 +250,9 @@ type BuildOptions struct {
 	// AddDiskTakes also places audio files found on disk that the session does not register
 	// (ptx.PTXAudio.DiskTakes), at their recording timestamp.
 	AddDiskTakes bool
+	// Mixer, if set, also translates the tracks: one FL Studio insert per track that has audible
+	// clips (plus the buses they feed), with routing, send levels and volumes.
+	Mixer *ptx.Mixer
 }
 
 // flItemMuted is the playlist item flag FL Studio sets on a muted clip (seen as 0x2040).
@@ -220,6 +267,8 @@ type plItem struct {
 	endMS      float32
 	isAutoClip bool
 	muted      bool
+	fadeInMS   float32
+	fadeOutMS  float32
 }
 
 // BuildFLPFull creates the project and returns it with a human-readable report.
@@ -321,6 +370,10 @@ func BuildFLPFull(o BuildOptions) ([]byte, string, error) {
 		}
 	}
 	sides := lineSides(lines)
+	var plan mixPlan
+	if o.Mixer != nil {
+		plan = planMixer(o.Mixer, lines, nRegular)
+	}
 	sr := float64(o.Audio.SampleRate)
 	origMap := newTempoMap(o.Events)
 	t0 := origMap.timeAtBeat(float64(o.StartBar-1) * 4)
@@ -328,8 +381,9 @@ func BuildFLPFull(o BuildOptions) ([]byte, string, error) {
 
 	var report strings.Builder
 	type chanKey struct {
-		path string
-		pan  int
+		path   string
+		pan    int
+		insert int
 	}
 	chanID := map[chanKey]int{}
 	var chanOrder []chanKey
@@ -352,7 +406,7 @@ func BuildFLPFull(o BuildOptions) ([]byte, string, error) {
 			if o.PathFor != nil {
 				path = o.PathFor(li, path)
 			}
-			key := chanKey{path, sides[li]}
+			key := chanKey{path, sides[li], insertFor(plan, li)}
 			id, ok := chanID[key]
 			if !ok {
 				id = len(chanOrder) + 1
@@ -370,11 +424,17 @@ func BuildFLPFull(o BuildOptions) ([]byte, string, error) {
 				src += -tStart * sr
 				tStart = 0
 			}
-			tick := math.Ceil(newMap.beatAtTime(tStart)*flPPQ - 1e-6)
+			// Starts and ends use the same rounding (nearest tick), so clips that touch in Pro
+			// Tools land on the very same tick and touch in FL too. The sub-tick difference is
+			// absorbed in the source offset, so the audio itself stays on its exact time.
+			tickF := newMap.beatAtTime(tStart) * flPPQ
+			tick := math.Round(tickF)
 			tc := newMap.timeAtBeat(tick / flPPQ)
-			if d := tc - tStart; d > 0 { // placed up to one tick late: absorb it in the source offset
-				src += d * sr
+			if src+(tc-tStart)*sr < 0 { // no source before the start of the file: place it late instead
+				tick = math.Ceil(tickF - 1e-6)
+				tc = newMap.timeAtBeat(tick / flPPQ)
 			}
+			src += (tc - tStart) * sr
 			endTick := math.Round(newMap.beatAtTime(tEnd) * flPPQ)
 			if endTick <= tick {
 				endTick = tick + 1
@@ -382,9 +442,11 @@ func BuildFLPFull(o BuildOptions) ([]byte, string, error) {
 			firstClipSec = math.Min(firstClipSec, tStart)
 			items = append(items, plItem{
 				tick: uint32(tick), ch: id, lenTicks: uint32(endTick - tick), lane: lane,
-				startMS: float32(src / sr * 1000),
-				endMS:   float32(float64(c.SrcOffset+c.Length) / sr * 1000),
-				muted:   li >= nRegular || line.Inactive || c.Muted, // recovered takes, playlists on no track and clips muted in Pro Tools
+				startMS:   float32(src / sr * 1000),
+				endMS:     float32(float64(c.SrcOffset+c.Length) / sr * 1000),
+				muted:     li >= nRegular || line.Inactive || c.Muted, // recovered takes, playlists on no track and clips muted in Pro Tools
+				fadeInMS:  float32(float64(c.FadeIn) / sr * 1000),
+				fadeOutMS: float32(float64(c.FadeOut) / sr * 1000),
 			})
 		}
 		fmt.Fprintf(&report, "  line %d: %s (%d clips)\n", lane, line.Name, len(line.Clips))
@@ -408,6 +470,8 @@ func BuildFLPFull(o BuildOptions) ([]byte, string, error) {
 				d = utf16z(key.path)
 			case 219:
 				binary.LittleEndian.PutUint32(d, uint32(key.pan))
+			case 104: // the insert this channel plays through
+				binary.LittleEndian.PutUint16(d, uint16(key.insert))
 			}
 			chEvs = append(chEvs, flEv{e.id, d})
 		}
@@ -434,6 +498,21 @@ func BuildFLPFull(o BuildOptions) ([]byte, string, error) {
 		if it.muted {
 			binary.LittleEndian.PutUint16(b[18:], binary.LittleEndian.Uint16(b[18:])|flItemMuted)
 		}
+		// Fades: lengths in ms at +36 (in) and +44 (out); +56 is the curve word.
+		// Straight fade-in = 0x0101 (from a hand-made test), straight fade-out = 0x1002
+		// (reference project). Both together are OR-ed (0x1103, unverified).
+		var curve uint16
+		if it.fadeInMS > 0 {
+			binary.LittleEndian.PutUint32(b[36:], math.Float32bits(it.fadeInMS))
+			curve |= 0x0101
+		}
+		if it.fadeOutMS > 0 {
+			binary.LittleEndian.PutUint32(b[44:], math.Float32bits(it.fadeOutMS))
+			curve |= 0x1002
+		}
+		if curve != 0 {
+			binary.LittleEndian.PutUint16(b[56:], curve)
+		}
 		plData = append(plData, b...)
 	}
 	pi := indexOfID(evs, 233, 0)
@@ -446,6 +525,23 @@ func BuildFLPFull(o BuildOptions) ([]byte, string, error) {
 		plData = append(plData, a...)
 	}
 	evs[pi] = flEv{233, plData}
+
+	// mixer: inserts, routing, send levels, volumes (the master is left as FL's default for now)
+	mixNotes := plan.notes
+	if len(plan.inserts) > 0 {
+		if ne, err := applyMixer(evs, plan.master, plan.inserts); err != nil {
+			mixNotes = append(mixNotes, "The mixer could not be written: "+err.Error())
+		} else {
+			evs = ne
+			evs = applyPlaylistTracks(evs, plan.lines)
+			for _, l := range plan.info {
+				fmt.Fprintf(&report, "  %s\n", l)
+			}
+		}
+	}
+	for _, n := range mixNotes {
+		fmt.Fprintf(&report, "  NOTE: %s\n", n)
+	}
 
 	// project tempo
 	if ti := indexOfID(evs, 156, 0); ti >= 0 {
@@ -469,4 +565,12 @@ func BuildFLPFull(o BuildOptions) ([]byte, string, error) {
 		return nil, report.String(), errors.New("no audio clips could be placed")
 	}
 	return serializeFL(head, evs), report.String(), nil
+}
+
+// insertFor is the insert a playlist line feeds (0 = master).
+func insertFor(p mixPlan, li int) int {
+	if li < len(p.lineInsert) {
+		return p.lineInsert[li]
+	}
+	return 0
 }
